@@ -1,0 +1,11 @@
+[project]
+name = "transolver3"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "lightning>=2.6.1",
+    "pyvista>=0.47.3",
+    "torch>=2.0.0,<2.7.0",
+]
