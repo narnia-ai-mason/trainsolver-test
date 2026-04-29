@@ -494,6 +494,10 @@ class TrainConfig:
     min_lr: float = 1e-6              # Transolver-3: cosine decay floor
     max_grad_norm: float | None = 1.0  # Transolver-3: clip at 1.0
     ckpt_path: str | None = "transolver3.ckpt"
+    profile_dir: str | None = None     # if set, dump torch.profiler trace + sysstat CSV here
+    profile_wait: int = 10             # torch.profiler schedule: skip these many steps
+    profile_warmup: int = 2
+    profile_active: int = 5
 
 
 def compute_sample_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -557,6 +561,25 @@ def _train_impl(
     build_dataloaders: Callable[[], tuple[Iterable, Iterable]],
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
 ) -> None:
+    import json
+    import time as _time
+    from pathlib import Path as _Path
+
+    # Reap-on-parent-death: if rank 0 dies abnormally (OOM, SIGSEGV, ...),
+    # Lightning Fabric's subprocess_script launcher does NOT signal the rank
+    # 1..N-1 children, so they keep spinning in NCCL collective until the
+    # ~30-minute default timeout, holding 20+ GB each. PR_SET_PDEATHSIG hands
+    # the kernel a SIGTERM to deliver to *this* process the moment its parent
+    # exits. Linux only; harmless no-op elsewhere.
+    if fabric.global_rank != 0:
+        try:
+            import ctypes, signal as _signal
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            PR_SET_PDEATHSIG = 1
+            libc.prctl(PR_SET_PDEATHSIG, _signal.SIGTERM, 0, 0, 0)
+        except Exception:
+            pass
+
     if loss_fn is None:
         loss_fn = F.mse_loss
 
@@ -609,52 +632,122 @@ def _train_impl(
         "target_stats": target_stats,
     }
 
-    for epoch in range(fabric_cfg.epochs):
-        model.train()
-        for step, batch in enumerate(train_loader):
-            points, features, targets = batch
-            is_accumulating = (step + 1) % fabric_cfg.grad_accum != 0
-            with fabric.no_backward_sync(model, enabled=is_accumulating):
-                pred = model(points, features)
-                loss = loss_fn(pred, targets) / fabric_cfg.grad_accum
-                fabric.backward(loss)
-            if not is_accumulating:
-                if fabric_cfg.max_grad_norm is not None:
-                    fabric.clip_gradients(model, optimizer, max_norm=fabric_cfg.max_grad_norm)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad()
-            if step % fabric_cfg.log_every == 0:
-                lr_now = scheduler.get_last_lr()[0]
-                fabric.print(
-                    f"epoch {epoch} step {step} loss {loss.item() * fabric_cfg.grad_accum:.4e} lr {lr_now:.2e}"
-                )
-
-        model.eval()
-        per_sample: dict[str, list[torch.Tensor]] = {}
-        with torch.no_grad():
-            for batch in val_loader:
-                points, features, targets = batch
-                pred = model(points, features)
-                m = compute_sample_metrics(pred, targets)
-                for k, v in m.items():
-                    per_sample.setdefault(k, []).append(v.detach())
-
-        flat = {k: torch.cat(vs, dim=0) for k, vs in per_sample.items()}
-        report = {
-            "rel_l2": flat["rel_l2"].mean().item(),
-            "rel_l1": flat["rel_l1"].mean().item(),
-            "mse": flat["mse"].mean().item(),
-            "mae": flat["mae"].mean().item(),
-            "max_err": flat["max_err"].max().item(),
-            "r2": flat["r2"].mean().item(),
-        }
-        fabric.print(
-            f"epoch {epoch} | rel_l2 {report['rel_l2']:.4e} | rel_l1 {report['rel_l1']:.4e} | "
-            f"r2 {report['r2']:.4f} | mse {report['mse']:.4e} | mae {report['mae']:.4e} | "
-            f"max_err {report['max_err']:.4e}"
+    # ---- Profiling setup (no-op when profile_dir is None) -----------------
+    profile_dir = _Path(fabric_cfg.profile_dir) if fabric_cfg.profile_dir else None
+    prof = None
+    sampler = None
+    if profile_dir is not None:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        prof = torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ],
+            schedule=torch.profiler.schedule(
+                wait=fabric_cfg.profile_wait,
+                warmup=fabric_cfg.profile_warmup,
+                active=fabric_cfg.profile_active,
+                repeat=1,
+            ),
+            on_trace_ready=torch.profiler.tensorboard_trace_handler(
+                str(profile_dir),
+                worker_name=f"rank{fabric.global_rank}",
+            ),
+            record_shapes=False,
+            with_stack=False,
         )
+        if fabric.is_global_zero:
+            from profiling import SystemSampler
+            sampler = SystemSampler(profile_dir / "sysstat.csv", period_s=1.0)
 
-        state["epoch"] = epoch + 1
-        if fabric_cfg.ckpt_path:
-            fabric.save(fabric_cfg.ckpt_path, state)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    wall_start = _time.time()
+    if sampler is not None:
+        sampler.start()
+    if prof is not None:
+        prof.start()
+
+    last_epoch_completed = 0
+    try:
+        for epoch in range(fabric_cfg.epochs):
+            model.train()
+            for step, batch in enumerate(train_loader):
+                points, features, targets = batch
+                is_accumulating = (step + 1) % fabric_cfg.grad_accum != 0
+                with fabric.no_backward_sync(model, enabled=is_accumulating):
+                    pred = model(points, features)
+                    loss = loss_fn(pred, targets) / fabric_cfg.grad_accum
+                    fabric.backward(loss)
+                if not is_accumulating:
+                    if fabric_cfg.max_grad_norm is not None:
+                        fabric.clip_gradients(model, optimizer, max_norm=fabric_cfg.max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad()
+                if step % fabric_cfg.log_every == 0:
+                    lr_now = scheduler.get_last_lr()[0]
+                    fabric.print(
+                        f"epoch {epoch} step {step} loss {loss.item() * fabric_cfg.grad_accum:.4e} lr {lr_now:.2e}"
+                    )
+                if prof is not None:
+                    prof.step()
+
+            model.eval()
+            per_sample: dict[str, list[torch.Tensor]] = {}
+            with torch.no_grad():
+                for batch in val_loader:
+                    points, features, targets = batch
+                    pred = model(points, features)
+                    m = compute_sample_metrics(pred, targets)
+                    for k, v in m.items():
+                        per_sample.setdefault(k, []).append(v.detach())
+
+            flat = {k: torch.cat(vs, dim=0) for k, vs in per_sample.items()}
+            report = {
+                "rel_l2": flat["rel_l2"].mean().item(),
+                "rel_l1": flat["rel_l1"].mean().item(),
+                "mse": flat["mse"].mean().item(),
+                "mae": flat["mae"].mean().item(),
+                "max_err": flat["max_err"].max().item(),
+                "r2": flat["r2"].mean().item(),
+            }
+            fabric.print(
+                f"epoch {epoch} | rel_l2 {report['rel_l2']:.4e} | rel_l1 {report['rel_l1']:.4e} | "
+                f"r2 {report['r2']:.4f} | mse {report['mse']:.4e} | mae {report['mae']:.4e} | "
+                f"max_err {report['max_err']:.4e}"
+            )
+
+            state["epoch"] = epoch + 1
+            if fabric_cfg.ckpt_path:
+                fabric.save(fabric_cfg.ckpt_path, state)
+            last_epoch_completed = epoch + 1
+    finally:
+        if prof is not None:
+            try:
+                prof.stop()
+            except Exception as e:
+                fabric.print(f"[profile] prof.stop() raised: {e!r}")
+        if sampler is not None:
+            sampler.stop()
+        if profile_dir is not None:
+            wall_s = _time.time() - wall_start
+            peak_mb = (
+                torch.cuda.max_memory_allocated() / (1024 ** 2)
+                if torch.cuda.is_available() else 0.0
+            )
+            rank_summary = {
+                "rank": fabric.global_rank,
+                "world_size": fabric.world_size,
+                "peak_cuda_mb": round(peak_mb, 1),
+                "wall_s": round(wall_s, 1),
+                "epochs_completed": last_epoch_completed,
+                "epochs_requested": fabric_cfg.epochs,
+                "n_layers": model_cfg.n_layers,
+                "tile_size": model_cfg.tile_size,
+                "hidden_dim": model_cfg.hidden_dim,
+                "slice_num": model_cfg.slice_num,
+                "precision": fabric_cfg.precision,
+            }
+            with open(profile_dir / f"rank{fabric.global_rank}_summary.json", "w") as fh:
+                json.dump(rank_summary, fh, indent=2)

@@ -35,6 +35,44 @@ def cmd_train(args: argparse.Namespace) -> None:
     # load and end up with disjoint visible-device sets, causing NCCL's
     # "Duplicate GPU detected" error during DDP init.
     is_subprocess = "LOCAL_RANK" in os.environ
+
+    # Parent-only safeguard: when this process exits (cleanly OR after an
+    # uncaught Python exception like OOM), make sure no DDP rank worker keeps
+    # spinning. Lightning Fabric does not always reap them, and a worker stuck
+    # in NCCL collective will hold 20+ GB until NCCL_TIMEOUT (~30 min). This
+    # complements PR_SET_PDEATHSIG inside _train_impl: PDEATHSIG handles a
+    # parent SIGSEGV/SIGKILL, this handles a clean Python shutdown.
+    if not is_subprocess:
+        import atexit
+        import signal as _signal
+
+        def _reap_train_children() -> None:
+            try:
+                import psutil
+                me = psutil.Process(os.getpid())
+                kids = me.children(recursive=True)
+            except Exception:
+                return
+            if not kids:
+                return
+            for c in kids:
+                try:
+                    c.send_signal(_signal.SIGTERM)
+                except Exception:
+                    pass
+            try:
+                psutil.wait_procs(kids, timeout=3)
+            except Exception:
+                pass
+            for c in kids:
+                try:
+                    if c.is_running():
+                        c.kill()
+                except Exception:
+                    pass
+
+        atexit.register(_reap_train_children)
+
     n_devices: int | str
     if args.auto_idle and not is_subprocess:
         n_devices = select_idle_gpus(args.devices, max_memory_mb=args.idle_mem_mb, max_util=args.idle_util)
@@ -55,6 +93,10 @@ def cmd_train(args: argparse.Namespace) -> None:
         min_lr=args.min_lr,
         max_grad_norm=(args.max_grad_norm if args.max_grad_norm > 0 else None),
         ckpt_path=args.ckpt,
+        profile_dir=args.profile_dir,
+        profile_wait=args.profile_wait,
+        profile_warmup=args.profile_warmup,
+        profile_active=args.profile_active,
     )
     model_cfg = Transolver3Config(
         space_dim=3,
@@ -88,13 +130,21 @@ def cmd_train(args: argparse.Namespace) -> None:
 # infer                                                                       #
 # --------------------------------------------------------------------------- #
 
-def _load_model(ckpt_path: str, device: torch.device) -> tuple[Transolver3, Transolver3Config, dict]:
+def _load_model(
+    ckpt_path: str,
+    device: torch.device,
+    tile_size_override: int | None = None,
+) -> tuple[Transolver3, Transolver3Config, dict]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if "model_cfg" not in ckpt:
         raise RuntimeError(
             f"Checkpoint {ckpt_path} has no `model_cfg` field; was it produced by this codebase?"
         )
     cfg = Transolver3Config(**ckpt["model_cfg"])
+    if tile_size_override is not None:
+        # tile_size only controls iteration granularity inside PhysicsAttention;
+        # weights are unaffected, so the state_dict load that follows is safe.
+        cfg.tile_size = tile_size_override
     model = Transolver3(cfg)
     model.load_state_dict(ckpt["model"])
     model.to(device).eval()
@@ -103,7 +153,7 @@ def _load_model(ckpt_path: str, device: torch.device) -> tuple[Transolver3, Tran
 
 def cmd_infer(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, _, ckpt = _load_model(args.ckpt, device)
+    model, _, ckpt = _load_model(args.ckpt, device, tile_size_override=args.tile_size)
 
     stats = ckpt.get("target_stats")
     if not stats or "mean" not in stats or "std" not in stats:
@@ -124,18 +174,45 @@ def cmd_infer(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for stl_path in stl_paths:
-        out_path = out_dir / (stl_path.stem + "_pred.vtp")
-        predict_stl_to_vtp(
-            model,
-            str(stl_path),
-            str(out_path),
-            cfg=ds_cfg,
-            device=device,
-            use_cache=args.use_cache,
-            chunk_size=args.chunk_size,
-        )
-        print(f"{stl_path.name} -> {out_path}")
+    profiler = None
+    if args.profile_dir:
+        from profiling import InferenceProfiler
+        profile_dir = Path(args.profile_dir)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        profiler = InferenceProfiler(profile_dir / "results.csv")
+
+    mode = ("cache" if args.use_cache else "forward")
+    chunk = args.chunk_size if args.use_cache else ""
+
+    try:
+        for stl_path in stl_paths:
+            out_path = out_dir / (stl_path.stem + "_pred.vtp")
+            n_points = ""
+            if profiler is not None:
+                # Best-effort point count for the CSV row.
+                try:
+                    import pyvista as _pv
+                    n_points = int(_pv.read(str(stl_path)).n_points)
+                except Exception:
+                    n_points = ""
+                with profiler.measure(
+                    stl=stl_path.name, mode=mode, chunk_size=chunk, n_points=n_points
+                ):
+                    predict_stl_to_vtp(
+                        model, str(stl_path), str(out_path),
+                        cfg=ds_cfg, device=device,
+                        use_cache=args.use_cache, chunk_size=args.chunk_size,
+                    )
+            else:
+                predict_stl_to_vtp(
+                    model, str(stl_path), str(out_path),
+                    cfg=ds_cfg, device=device,
+                    use_cache=args.use_cache, chunk_size=args.chunk_size,
+                )
+            print(f"{stl_path.name} -> {out_path}")
+    finally:
+        if profiler is not None:
+            profiler.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -191,6 +268,12 @@ def main() -> None:
     pt.add_argument("--strategy", default="ddp")
     pt.add_argument("--precision", default="bf16-mixed")
     pt.add_argument("--ckpt", default="transolver3.ckpt")
+    pt.add_argument("--profile-dir", default=None,
+                    help="If set, dump torch.profiler trace + sysstat.csv + per-rank summary here")
+    pt.add_argument("--profile-wait", type=int, default=10,
+                    help="torch.profiler schedule: skip these many initial steps")
+    pt.add_argument("--profile-warmup", type=int, default=2)
+    pt.add_argument("--profile-active", type=int, default=5)
     _add_model_args(pt)
     pt.set_defaults(func=cmd_train)
 
@@ -206,6 +289,13 @@ def main() -> None:
     pi.add_argument("--chunk-size", type=int, default=None,
                     help="Mesh chunk size for cached inference (defaults to the model's tile_size). "
                          "Lower this if --use-cache still OOMs.")
+    pi.add_argument("--tile-size", type=int, default=None,
+                    help="Override the model's tile_size at inference time. Affects only the "
+                         "non-cache forward path's per-tile iteration granularity (no effect on "
+                         "weights or output). Useful for sweeping the time/memory tradeoff.")
+    pi.add_argument("--profile-dir", default=None,
+                    help="If set, append per-STL wall time / CUDA peak / RAM peak to "
+                         "<dir>/results.csv via InferenceProfiler.")
     pi.set_defaults(func=cmd_infer)
 
     args = p.parse_args()
